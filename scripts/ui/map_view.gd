@@ -6,8 +6,11 @@ extends Control
 
 const Look := preload("res://scripts/ui/look.gd")
 const Sim := preload("res://scripts/sim/sim.gd")
+const War := preload("res://scripts/sim/war.gd")
 
 signal region_tapped(region_idx: int)
+signal send_requested(from: int, to: int)   ## campaign: tap or drag from your region into a neighbour
+signal battle_tapped(region_idx: int)
 
 const CELL := 6            ## screen pixels per map cell
 const TILE := 24           ## terrain pattern size (tileable)
@@ -31,6 +34,14 @@ var _patterns := {}        ## "terrain|owner" -> Image
 var _waves: Array = []    ## capture waves: {region, old, t, dist, far}
 var _seen_events := 0
 var _t := 0.0
+var selected := 0          ## campaign: your region whose soldiers you're about to send
+var _outline: PackedVector2Array = []   ## selected region's edge cells (pairs: from, to)
+var _press_region := 0
+var _drag_pos := Vector2(-1, -1)
+var _pops: Array = []      ## production pop-ups: {pos, text, col, t}
+var _pop_due := {}         ## region -> seconds until its next pop-up
+const POP_EVERY := 6.0
+const POP_SECONDS := 1.6
 
 
 func _ready() -> void:
@@ -67,8 +78,10 @@ func _process(delta: float) -> void:
 		w.t += delta
 		if w.t >= WAVE_SECONDS:
 			_waves.erase(w)
-	if not sim.battles.is_empty() or not sim.npc_raids.is_empty() or not _waves.is_empty() or not sim.annexes.is_empty():
-		queue_redraw()
+	if sim.campaign:
+		_tick_pops(sim, delta)
+	if sim.campaign or not sim.battles.is_empty() or not sim.npc_raids.is_empty() or not _waves.is_empty() or not sim.annexes.is_empty():
+		queue_redraw()   # the campaign map always has something moving
 
 
 func refresh_live() -> void:
@@ -273,8 +286,257 @@ func _draw() -> void:
 			_arrow(_anchor(sim, from), _anchor(sim, battle.region), Look.ACCENT)
 	for raid in sim.npc_raids:
 		_arrow(_anchor(sim, raid.from), _anchor(sim, raid.target), Look.BAD)
+	if sim.campaign:
+		_draw_campaign(sim)
+		return
 	for reg in sim.regions:
 		_label(sim, reg)
+
+
+# =============================================================================
+# The campaign layer: stacks, marches, battles, selection
+# =============================================================================
+
+func _draw_campaign(sim) -> void:
+	var o := _origin()
+	if selected > 0 and not sim.owns(selected):
+		select(0)
+	# The selected region's outline pulses; neighbours you can send to get a marker.
+	if selected > 0:
+		var a := 0.55 + 0.45 * sin(_t * 6.0)
+		for i in range(0, _outline.size(), 2):
+			draw_rect(Rect2(o + _outline[i], _outline[i + 1]), Color(1, 1, 1, a))
+	for reg in sim.regions:
+		if reg.owner == Sim.PLAYER:
+			_draw_buildings(sim, reg)
+	for m in sim.marches:
+		_draw_march(sim, m)
+	for reg in sim.regions:
+		_campaign_label(sim, reg)
+	_draw_pops()
+	if selected > 0:
+		for n in sim.neighbours(selected):
+			_target_marker(_anchor(sim, n) + Vector2(0, 14), Look.ACCENT if sim.owns(n) else Look.BAD)
+	if _drag_pos.x >= 0.0 and _press_region > 0 and sim.owns(_press_region):
+		_arrow(_anchor(sim, _press_region), _drag_pos, Look.ACCENT)
+	if selected > 0:
+		_hint(sim, "%s: %s soldiers. Tap next door to send them, or tap again to open." % [sim.region(selected).name, Look.num(War.stack(sim, selected))])
+
+
+## Your buildings stand in their region: little houses in their colours,
+## smoke over the factories, a flag over the barracks.
+func _draw_buildings(sim, reg: Dictionary) -> void:
+	var list: Array = sim.buildings_in(reg.index)
+	if list.is_empty():
+		return
+	var per_row := 6
+	var rows := ceili(list.size() / float(per_row))
+	var base := _anchor(sim, reg.index) + Vector2(0, 22)
+	for i in list.size():
+		var bd: Dictionary = list[i]
+		var row := i / per_row
+		var in_row := mini(per_row, list.size() - row * per_row)
+		var p := (base + Vector2((i % per_row - (in_row - 1) * 0.5) * 7.0, row * 7.0 - (rows - 1) * 3.5)).floor()
+		var col: Color = Look.BUILDING_LOOK[bd.type].color
+		draw_rect(Rect2(p + Vector2(-3, -2), Vector2(7, 6)), Color(0, 0, 0, 0.6))
+		draw_rect(Rect2(p + Vector2(-2, 0), Vector2(5, 3)), col)
+		draw_rect(Rect2(p + Vector2(-1, -1), Vector2(3, 1)), col.darkened(0.35))
+		draw_rect(Rect2(p + Vector2(0, -2), Vector2(1, 1)), col.darkened(0.35))
+		draw_rect(Rect2(p + Vector2(0, 1), Vector2(1, 2)), Color(0, 0, 0, 0.55))   # a door
+		if bd.level > 1:
+			draw_rect(Rect2(p + Vector2(2, -2), Vector2(1, 1)), Color("#f2c94c"))   # upgraded
+		if bd.type.begins_with("factory"):
+			var k := fmod(_t * 0.8 + i * 0.37, 1.0)
+			draw_rect(Rect2(p + Vector2(1 + k * 2.0, -3 - k * 6.0), Vector2(1, 1)), Color(0.8, 0.8, 0.8, 1.0 - k))
+		elif bd.type == "barracks":
+			var wave := 1.0 if int(_t * 3.0 + i) % 2 == 0 else 0.0
+			draw_rect(Rect2(p + Vector2(-2, -5), Vector2(1, 4)), Color("#2a2a2a"))
+			draw_rect(Rect2(p + Vector2(-1, -5 + wave), Vector2(2, 1)), Look.OWNER_COLORS[Sim.PLAYER])
+
+
+## Every few seconds each of your regions shows what it makes: "+19" rising
+## in the colour of its biggest output, per minute of play.
+func _tick_pops(sim, delta: float) -> void:
+	for p in _pops.duplicate():
+		p.t += delta
+		if p.t > POP_SECONDS:
+			_pops.erase(p)
+	for reg in sim.regions:
+		if reg.owner != Sim.PLAYER:
+			continue
+		var due: float = _pop_due.get(reg.index, POP_EVERY * fmod(reg.index * 0.37, 1.0))
+		due -= delta
+		if due <= 0.0:
+			due += POP_EVERY
+			var made := {}
+			for bd in sim.buildings_in(reg.index):
+				var out: Dictionary = sim.building_output(bd)
+				if out.resource in ["metal", "fuel", "food", "citizens", "rations", "equipment"]:
+					made[out.resource] = made.get(out.resource, 0.0) + out.amount
+			var best := ""
+			for r in made:
+				if best == "" or made[r] > made[best]:
+					best = r
+			if best != "" and made[best] > 0.0:
+				_pops.append({"pos": _anchor(sim, reg.index) + Vector2(10, 14), "t": 0.0,
+					"text": "+%s" % Look.num(made[best] / 60.0), "col": Look.RESOURCE_COLORS.get(best, Look.TEXT)})
+		_pop_due[reg.index] = due
+
+
+func _draw_pops() -> void:
+	var font := get_theme_default_font()
+	for p in _pops:
+		var k: float = p.t / POP_SECONDS
+		var pos: Vector2 = (p.pos + Vector2(0, -k * 14.0)).floor()
+		var col: Color = p.col
+		col.a = 1.0 - k * k
+		draw_rect(Rect2(pos + Vector2(-5, -5), Vector2(3, 3)), col)
+		draw_string(font, pos + Vector2(1, 1), p.text, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, Color(0, 0, 0, col.a * 0.9))
+		draw_string(font, pos, p.text, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, col)
+
+
+func select(r: int) -> void:
+	selected = r
+	_outline = PackedVector2Array()
+	if r <= 0:
+		return
+	var sim = Game.sim
+	var W: int = sim.map.w
+	var cells: PackedInt32Array = sim.map.cells
+	for i in cells.size():
+		if cells[i] != r:
+			continue
+		var p := Vector2(i % W, i / W) * CELL
+		if i % W == 0 or cells[i - 1] != r:
+			_outline.append_array([p, Vector2(1, CELL)])
+		if i % W == W - 1 or cells[i + 1] != r:
+			_outline.append_array([p + Vector2(CELL - 1, 0), Vector2(1, CELL)])
+		if i < W or cells[i - W] != r:
+			_outline.append_array([p, Vector2(CELL, 1)])
+		if i >= cells.size() - W or cells[i + W] != r:
+			_outline.append_array([p + Vector2(0, CELL - 1), Vector2(CELL, 1)])
+
+
+func _hint(sim, text: String) -> void:
+	var font := get_theme_default_font()
+	var o := _origin()
+	var w := size.x - 8.0
+	var lines := font.get_multiline_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, w - 8.0, Look.FONT_SIZE)
+	draw_rect(Rect2(Vector2(4, 4), Vector2(w, lines.y + 6)), Color(0, 0, 0, 0.75))
+	draw_multiline_string(font, Vector2(8, 4 + Look.FONT_SIZE), text, HORIZONTAL_ALIGNMENT_LEFT, w - 8.0, Look.FONT_SIZE, -1, Look.TEXT)
+
+
+func _target_marker(p: Vector2, col: Color) -> void:
+	var bob := floorf(fmod(_t * 4.0, 2.0))
+	var q := (p + Vector2(0, bob)).floor()
+	draw_colored_polygon(PackedVector2Array([q + Vector2(-4, -3), q + Vector2(4, -3), q + Vector2(0, 2)]), Color(0, 0, 0, 0.7))
+	draw_colored_polygon(PackedVector2Array([q + Vector2(-3, -3), q + Vector2(3, -3), q + Vector2(0, 1)]), col)
+
+
+## A column of little soldiers on the road, with how many there are.
+func _draw_march(sim, m: Dictionary) -> void:
+	var a := _anchor(sim, m.from)
+	var b := _anchor(sim, m.to)
+	var span: float = maxf(m.arrives_at - m.started_at, 1e-9)
+	var p := clampf((sim.hours - m.started_at) / span, 0.0, 1.0)
+	var col: Color = Look.OWNER_COLORS.get(m.owner, Look.DIM)
+	var dir := (b - a).normalized()
+	var d := 0.0
+	var length := a.distance_to(b)
+	while d < length:   # the road ahead, faint
+		if d / length > p:
+			draw_rect(Rect2((a + dir * d).floor(), Vector2(1, 1)), Color(col, 0.7))
+		d += 3.0
+	var head := a.lerp(b, p)
+	var step := int(_t * 6.0)
+	for i in range(2, -1, -1):
+		_soldier(head - dir * (i * 9.0) + Vector2(0, -2 if (step + i) % 2 == 0 else 0), col, step + i, 2.0)
+	var tag := Look.num(m.n)
+	var font := get_theme_default_font()
+	var tw := font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE).x
+	var tp := (head + Vector2(6, -14)).floor()
+	draw_rect(Rect2(tp + Vector2(-2, -7), Vector2(tw + 4, 9)), Color(0, 0, 0, 0.8))
+	draw_rect(Rect2(tp + Vector2(-2, -7), Vector2(2, 9)), col)
+	draw_string(font, tp + Vector2(1, 0), tag, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, col.lightened(0.45))
+
+
+## A little pixel soldier (3x6, times `k`): helmet in their colour, legs stepping.
+func _soldier(at: Vector2, col: Color, frame: int, k: float = 1.0) -> void:
+	var p := at.floor() + Vector2(-1, -6) * k
+	var px := func(x: float, y: float, w: float, h: float, c: Color):
+		draw_rect(Rect2(p + Vector2(x, y) * k, Vector2(w, h) * k), c)
+	px.call(-1, -1, 5, 8, Color(0, 0, 0, 0.55))
+	px.call(0, 0, 3, 1, col.lightened(0.25))
+	px.call(1, 1, 1, 1, Color("#e8c9a0"))
+	px.call(0, 2, 3, 2, col)
+	px.call(3, 1, 1, 3, Color("#b8b8b8"))   # a spear
+	if frame % 2 == 0:
+		px.call(0, 4, 1, 2, Color("#2a2a2a"))
+		px.call(2, 4, 1, 2, Color("#2a2a2a"))
+	else:
+		px.call(1, 4, 1, 2, Color("#2a2a2a"))
+
+
+func _campaign_label(sim, reg: Dictionary) -> void:
+	var font := get_theme_default_font()
+	var p := _anchor(sim, reg.index)
+	var col: Color = Look.OWNER_COLORS.get(reg.owner, Look.DIM)
+	var words: PackedStringArray = reg.name.to_upper().split(" ")
+	var name_l := " ".join(words) if reg.name.length() <= 10 else words[0]
+	_banner(p + Vector2(0, -13), col, _is_capital(sim, reg))
+	var nw := font.get_string_size(name_l, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE).x
+	var np := Vector2(p.x - nw * 0.5, p.y - 1).floor()
+	draw_string(font, np + Vector2(1, 1), name_l, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, Color(0, 0, 0, 0.85))
+	draw_string(font, np, name_l, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, Look.TEXT)
+	var f: Dictionary = War.fight_at(sim, reg.index)
+	if not f.is_empty():
+		_battle_badge(sim, f, p + Vector2(0, 8))
+		return
+	if sim.annexing(reg.index):
+		var talk: Dictionary = sim.annexes.filter(func(a): return a.region == reg.index)[0]
+		_badge(p + Vector2(0, 8), "TALKS " + _clock(talk.ends_at - sim.hours), Look.OWNER_COLORS["Veyra Compact"], Color())
+		return
+	_badge(p + Vector2(0, 8), Look.num(War.stack(sim, reg.index)), col.lightened(0.45), col)
+
+
+## A dark tag with a soldier (when `soldier_col` is set) and text.
+func _badge(center: Vector2, text: String, text_col: Color, soldier_col: Color) -> void:
+	var font := get_theme_default_font()
+	var tw := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE).x
+	var icon := 5.0 if soldier_col.a > 0.0 else 0.0
+	var w := tw + icon + 4.0
+	var tl := (center - Vector2(w * 0.5, 4)).floor()
+	draw_rect(Rect2(tl, Vector2(w, 9)), Color(0, 0, 0, 0.72))
+	if soldier_col.a > 0.0:
+		_soldier(tl + Vector2(3, 8), soldier_col, 0)
+	draw_string(font, tl + Vector2(2 + icon, 7), text, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, text_col)
+
+
+## Crossed swords, sparks and the clock where a battle is on.
+func _battle_badge(sim, f: Dictionary, center: Vector2) -> void:
+	var st: Dictionary = War.fight_state(sim, f)
+	var flash := int(_t * 8.0) % 2 == 0
+	var c := center.floor()
+	var att: Color = Look.OWNER_COLORS.get(f.att, Look.DIM)
+	var dfn: Color = Look.OWNER_COLORS.get(f.def, Look.DIM)
+	# sparks
+	for i in 4:
+		var ang: float = _t * 3.0 + i * 1.7 + f.region
+		var r := 6.0 + fmod(_t * 20.0 + i * 5.0, 6.0)
+		draw_rect(Rect2((c + Vector2(cos(ang), sin(ang)) * r).floor(), Vector2(1, 1)), Color("#ffe08a") if i % 2 == 0 else Color.WHITE)
+	var text := "%s %s %s" % [Look.num(st.att), _clock(f.ends_at - sim.hours), Look.num(st.def)]
+	var font := get_theme_default_font()
+	var tw := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE).x
+	var tl := (c - Vector2(tw * 0.5 + 3, 4)).floor()
+	draw_rect(Rect2(tl, Vector2(tw + 6, 9)), Color("#3a1d1a") if flash else Color(0, 0, 0, 0.8))
+	draw_rect(Rect2(tl, Vector2(2, 9)), att)
+	draw_rect(Rect2(tl + Vector2(tw + 4, 0), Vector2(2, 9)), dfn)
+	draw_string(font, tl + Vector2(3, 7), text, HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, Look.TEXT)
+	# crossed swords above
+	var s := c + Vector2(0, -22)
+	for k in 5:
+		draw_rect(Rect2(s + Vector2(-2 + k, -2 + k), Vector2(1, 1)), Color("#d8d8d8"))
+		draw_rect(Rect2(s + Vector2(2 - k, -2 + k), Vector2(1, 1)), Color("#d8d8d8"))
 
 
 func _start_wave(sim, e: Dictionary) -> void:
@@ -428,9 +690,50 @@ func region_at(local: Vector2) -> int:
 func _gui_input(e: InputEvent) -> void:
 	# Touches arrive as mouse events too (Godot emulates the mouse from touch),
 	# so listening to the mouse alone covers phones, browsers and the editor.
-	var tapped: bool = e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT and not e.pressed
-	if tapped:
+	if e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT:
+		if e.pressed:
+			_press_region = region_at(e.position)
+			_drag_pos = Vector2(-1, -1)
+			return
 		var r := region_at(e.position)
-		if r > 0:
+		var start := _press_region
+		_press_region = 0
+		_drag_pos = Vector2(-1, -1)
+		if Game.sim.campaign:
+			_campaign_tap(start, r)
+			accept_event()
+		elif r > 0:
 			region_tapped.emit(r)
 			accept_event()
+	elif e is InputEventMouseMotion and _press_region > 0 and (e.button_mask & MOUSE_BUTTON_MASK_LEFT):
+		if region_at(e.position) != _press_region or _drag_pos.x >= 0.0:
+			_drag_pos = e.position
+
+
+## Campaign taps: pick one of your regions, then a neighbour to send its
+## soldiers there. A drag from your region into a neighbour does both at once.
+func _campaign_tap(start: int, r: int) -> void:
+	var sim = Game.sim
+	if r <= 0:
+		select(0)
+		return
+	if start > 0 and start != r and sim.owns(start) and sim.borders(start, r):
+		select(start)
+		send_requested.emit(start, r)
+		return
+	if selected > 0 and r != selected and sim.borders(selected, r):
+		send_requested.emit(selected, r)
+		return
+	var f: Dictionary = War.fight_at(sim, r)
+	if not f.is_empty() and (f.att == Sim.PLAYER or f.def == Sim.PLAYER):
+		battle_tapped.emit(r)
+		return
+	if sim.owns(r):
+		if selected == r:
+			select(0)
+			region_tapped.emit(r)
+		else:
+			select(r)
+		return
+	select(0)
+	region_tapped.emit(r)

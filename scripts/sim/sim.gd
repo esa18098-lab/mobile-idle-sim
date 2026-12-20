@@ -11,6 +11,7 @@ const BalanceData := preload("res://scripts/data/balance_data.gd")
 const Combat := preload("res://scripts/sim/combat.gd")
 const MapGen := preload("res://scripts/sim/map_gen.gd")
 const RegionNames := preload("res://scripts/sim/region_names.gd")
+const War := preload("res://scripts/sim/war.gd")
 
 const PLAYER := "You"
 const RESOURCES: PackedStringArray = ["citizens", "food", "metal", "fuel", "gold", "rations", "equipment"]
@@ -70,6 +71,15 @@ const AUTOMATION_EVERY_HOURS := 10.0 / 3600.0
 var _automation_due := 0.0
 var planet_won_at := -1.0      ## game hours when the last region became yours
 
+# --- the live campaign (see war.gd) --------------------------------------------
+## New games are campaigns: armies on the map, battles over time, opponents that
+## play. Balance checks against the sheet run without it (the idle rules).
+var campaign := false
+var marches: Array = []        ## {owner, from, to, n, started_at, arrives_at, on_capture}
+var fights: Array = []         ## see War._start_fight
+var ai := {}                   ## civ -> {war, next_attack_at, last_recruit}
+var _ai_due := 0.0
+
 # --- derived, cached ---------------------------------------------------------
 var _rates_dirty := true
 var _rates := {}
@@ -103,6 +113,17 @@ func _setup(data: BalanceData) -> void:
 		for i in first_plan.counts[type]:
 			_add_building(type, 1, 1)
 	_log("Start: %d buildings in %s, %d soldiers" % [buildings.size(), regions[0].name, soldiers])
+
+
+## Turns on the live campaign (new games do; sheet checks don't).
+func start_campaign() -> void:
+	campaign = true
+	soldiers = b.num("campaign_starting_soldiers")
+	train_target = 1e6            # barracks train whenever they have supplies; the Army sheet can stop them
+	npc_attacks_enabled = false   # the idle game's raids: opponents now march for real
+	for civ_name in civs:
+		ai[civ_name] = {"war": false, "next_attack_at": hours, "last_recruit": hours, "wake_at": 0.0}
+	_ai_due = hours
 
 
 func _load_civs() -> void:
@@ -648,6 +669,8 @@ func annex_blocker(region_idx: int) -> String:
 		return "Battle under way"
 	if annexing(region_idx):
 		return "Talks under way"
+	if campaign and not War.fight_at(self, region_idx).is_empty():
+		return "Battle under way"
 	var civ_name: String = region(region_idx).civ
 	if annexes.any(func(a): return region(a.region).civ == civ_name):
 		return "One talk at a time per civ"
@@ -715,6 +738,8 @@ func _next_event_hours() -> float:
 		t = minf(t, battle.ends_at)
 	for a in annexes:
 		t = minf(t, a.ends_at)
+	if campaign:
+		t = minf(t, War.next_event(self))
 	return t
 
 
@@ -747,7 +772,10 @@ func _tick(dt: float) -> void:
 	_run_factories(dt, r)
 	_run_barracks(dt, r)
 
-	hours += dt
+	if campaign:
+		War.advance(self, dt)
+	else:
+		hours += dt
 	_resolve_events()
 
 
@@ -891,6 +919,8 @@ func _run_factories(dt: float, r: Dictionary) -> void:
 
 
 func _run_barracks(dt: float, r: Dictionary) -> void:
+	if campaign and regions[0].owner != PLAYER:
+		return   # your army trains at the capital
 	var to_train := maxf(0.0, train_target - soldiers - _soldiers_in_battle_returning())
 	var n: float = minf(r.barracks_cap * dt, to_train)
 	n = minf(n, minf(res.citizens, minf(res.equipment, res.rations)))
@@ -942,29 +972,54 @@ func _finish_battle(battle: Dictionary) -> void:
 	var survivors: float = result.survivors
 	var left := survivors * b.num("garrison_left_share")
 	soldiers += survivors - left
-	reg.owner = PLAYER
+	_capture(battle.region, battle.get("on_capture", "Occupy"))
 	reg.garrison = left
+	_log("%s %s: %.0f survivors, %.0f stay as garrison" % ["Razed" if battle.get("on_capture", "Occupy") == "Raze" else "Captured",
+		reg.name, survivors, left], "captured", battle.region)
+
+
+## A region becomes yours by force: occupied (its buildings' slots partly kept)
+## or razed (salvage, and a penalty until your next capture).
+func _capture(region_idx: int, on_capture: String) -> void:
+	var reg := region(region_idx)
+	reg.owner = PLAYER
+	reg.garrison = 0.0
 	reg.kept_level = maxi(1, floori(avg_level()))
 	raze_penalty = false
-	if battle.get("on_capture", "Occupy") == "Raze":
+	if on_capture == "Raze":
 		res.metal += reg.slots * b.num("raze_metal_per_slot")
 		res.fuel += reg.slots * b.num("raze_fuel_per_slot")
 		reg.kept_credits = 0
 		razed_count += 1
 		raze_penalty = true
-		_log("Razed %s: %.0f survivors (%.0f stay), salvaged %.0f metal and %.0f fuel" % [reg.name, survivors, left,
-			reg.slots * b.num("raze_metal_per_slot"), reg.slots * b.num("raze_fuel_per_slot")], "captured", battle.region)
 	else:
 		reg.kept_credits = floori(reg.slots * (1.0 - b.num("occupy_rebuild_share")))
-		_log("Captured %s: %.0f survivors, %.0f stay as garrison" % [reg.name, survivors, left], "captured", battle.region)
+	if campaign:
+		_log("Took %s" % reg.name, "captured", region_idx)
 	_rates_dirty = true
+
+
+## A region of yours falls to a civ: your buildings there are theirs now.
+func _lose_region(region_idx: int, civ_name: String, garrison: float) -> void:
+	var reg := region(region_idx)
+	if region_idx == 1:
+		soldiers = 0.0   # the army at the capital fell with it
+	reg.owner = civ_name
+	reg.garrison = garrison
+	reg.kept_credits = 0
+	buildings = buildings.filter(func(bd): return bd.region != region_idx)
+	queue = queue.filter(func(q): return not (q.kind == "build" and q.region == region_idx))
+	_rates_dirty = true
+	_log("Lost %s to %s; its buildings are theirs now" % [reg.name, civ_name], "raid_lost", region_idx)
 
 
 func _finish_annex(region_idx: int) -> void:
 	var reg := region(region_idx)
-	soldiers += reg.garrison * b.num("annexed_garrison_join")
+	var joined: float = reg.garrison * b.num("annexed_garrison_join")
 	reg.owner = PLAYER
-	reg.garrison = 0.0
+	reg.garrison = joined if campaign else 0.0
+	if not campaign:
+		soldiers += joined
 	reg.kept_credits = reg.slots
 	reg.kept_level = maxi(1, floori(avg_level()))
 	raze_penalty = false
@@ -1167,13 +1222,7 @@ func _finish_raid(raid: Dictionary) -> void:
 		_log("%s broke off their attack on %s (you were away)" % [raid.civ, reg.name], "raid_repelled", raid.target)
 		return
 	offline_losses += 0 if online else 1
-	reg.owner = raid.civ
-	reg.garrison = raid.force * share
-	reg.kept_credits = 0
-	buildings = buildings.filter(func(bd): return bd.region != raid.target)
-	queue = queue.filter(func(q): return not (q.kind == "build" and q.region == raid.target))
-	_rates_dirty = true
-	_log("Lost %s to %s; its buildings are theirs now" % [reg.name, raid.civ], "raid_lost", raid.target)
+	_lose_region(raid.target, raid.civ, raid.force * share)
 
 
 ## Move soldiers from home into one of your regions, or back out.
@@ -1220,6 +1269,8 @@ func to_dict() -> Dictionary:
 		"npc_raids": npc_raids.duplicate(true), "next_npc_attack_at": next_npc_attack_at,
 		"auto_reinforce": auto_reinforce, "rng_state": str(rng.state), "npc_attacks_enabled": npc_attacks_enabled,
 		"automation": automation.duplicate(), "planet_won_at": planet_won_at,
+		"campaign": campaign, "marches": marches.duplicate(true), "fights": fights.duplicate(true),
+		"ai": ai.duplicate(true), "ai_due": _ai_due,
 	}
 
 
@@ -1294,6 +1345,27 @@ func apply_dict(d: Dictionary) -> void:
 			automation[k] = d.automation[k]
 	if d.has("rng_state"):
 		rng.state = int(d.rng_state)
+	campaign = bool(d.get("campaign", false))
+	marches = []
+	for m in d.get("marches", []):
+		marches.append({"owner": m.owner, "from": int(m.from), "to": int(m.to), "n": float(m.n),
+			"started_at": float(m.started_at), "arrives_at": float(m.arrives_at), "on_capture": m.on_capture})
+	fights = []
+	for f in d.get("fights", []):
+		var fight := {}
+		for k in f:
+			fight[k] = f[k]
+		for k in ["region", "from"]:
+			fight[k] = int(f[k])
+		for k in ["mult", "pa", "pd", "pa0", "pd0", "k", "t0", "started_at", "ends_at", "militia", "d_total"]:
+			fight[k] = float(f[k])
+		fights.append(fight)
+	ai = {}
+	for civ_name in d.get("ai", {}):
+		var st: Dictionary = d.ai[civ_name]
+		ai[civ_name] = {"war": bool(st.war), "next_attack_at": float(st.next_attack_at), "last_recruit": float(st.last_recruit),
+			"wake_at": float(st.get("wake_at", 0.0))}
+	_ai_due = float(d.get("ai_due", hours))
 	_rates_dirty = true
 
 

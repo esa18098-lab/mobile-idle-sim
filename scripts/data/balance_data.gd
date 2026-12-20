@@ -47,6 +47,10 @@ const REQUIRED_INPUT_KEYS: PackedStringArray = [
 	"npc_attack_interval_min", "npc_attack_share", "npc_repel_gold_per_attacker",
 	"npc_offline_loss_cap", "storage_cap_hours", "river_crossing_defense",
 	"map_cautious_hours_min", "map_cautious_hours_max",
+	"march_minutes", "march_river_mult", "reserve_march_share", "order_charge_speed",
+	"order_charge_losses", "order_hold_speed", "order_hold_losses", "retreat_loss",
+	"ai_recruit_per_region_hr", "ai_army_cap_mult", "ai_defense_margin", "ai_min_garrison",
+	"ai_attack_cooldown_min", "ai_war_at_regions", "capital_militia", "ai_muster_min", "campaign_starting_soldiers",
 ]
 
 const REQUIRED_BUILDING_KEYS: PackedStringArray = [

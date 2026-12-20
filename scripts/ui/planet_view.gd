@@ -6,6 +6,8 @@ const Sim := preload("res://scripts/sim/sim.gd")
 const MapView := preload("res://scripts/ui/map_view.gd")
 
 signal region_tapped(region_idx: int)
+signal send_requested(from: int, to: int)
+signal battle_tapped(region_idx: int)
 signal market_tapped
 signal diplomacy_tapped
 signal automate_tapped
@@ -42,6 +44,8 @@ func _ready() -> void:
 	map_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	map_view.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	map_view.region_tapped.connect(func(r): region_tapped.emit(r))
+	map_view.send_requested.connect(func(a, b): send_requested.emit(a, b))
+	map_view.battle_tapped.connect(func(r): battle_tapped.emit(r))
 	add_child(map_view)
 	rebuild()
 

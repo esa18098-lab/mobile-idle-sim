@@ -10,6 +10,7 @@ const BalanceData := preload("res://scripts/data/balance_data.gd")
 const Combat := preload("res://scripts/sim/combat.gd")
 const Sim := preload("res://scripts/sim/sim.gd")
 const AutoPlayer := preload("res://scripts/sim/autoplayer.gd")
+const War := preload("res://scripts/sim/war.gd")
 const GOLDEN_TOLERANCE := 0.05
 
 var _passed := 0
@@ -69,6 +70,9 @@ func _run_all() -> void:
 	_finished("test_ui_raids", test_ui_raids())
 	_finished("test_automation", test_automation(b))
 	_finished("test_ui_automation_only", test_ui_automation_only())
+	_finished("test_campaign_battles", test_campaign_battles(b))
+	_finished("test_campaign_opponents", test_campaign_opponents(b))
+	_finished("test_campaign_offline_and_saves", test_campaign_offline_and_saves(b))
 
 	print("\n%d passed, %d failed, %d skipped" % [_passed, _failed, _skipped])
 	quit(1 if _failed > 0 else 0)
@@ -1024,3 +1028,188 @@ func _finished(test_name: String, result) -> void:
 func _skip(name: String) -> void:
 	_skipped += 1
 	print("  skip  ", name)
+
+
+# =============================================================================
+# The live campaign (war.gd)
+# =============================================================================
+
+## A campaign on the sheet's layout, opponents quiet unless a test wakes them.
+func _campaign(b, soldiers: float = 100.0):
+	var sim = Sim.new_home_planet(b)
+	sim.start_campaign()
+	sim.soldiers = soldiers
+	sim.set_train_target(0.0)
+	return sim
+
+
+func _march_and_arrive(sim, from: int, to: int, n: int) -> void:
+	War.send(sim, from, to, n)
+	sim.advance(War.march_minutes(sim, from, to) / 60.0 + 1e-6)
+
+
+func test_campaign_battles(b) -> bool:
+	var sim = _campaign(b)
+	_check("campaign: the sheet layout has the capital next to region 2", sim.borders(1, 2))
+	var m := War.march_minutes(sim, 1, 2)
+	_check_close("campaign: march time is base x the destination's terrain", m, b.num("march_minutes") * sim.region(2).defense_mod)
+	War.send(sim, 1, 2, 30)
+	_check_close("campaign: soldiers leave the capital when they march", sim.soldiers, 70.0)
+	sim.advance(m / 60.0 * 0.5)
+	_check("campaign: half way there, no battle yet", sim.fights.is_empty() and sim.marches.size() == 1)
+	sim.advance(m / 60.0 * 0.5 + 1e-6)
+	_check("campaign: arriving starts a battle", sim.fights.size() == 1 and sim.marches.is_empty())
+	var f: Dictionary = sim.fights[0]
+	var g: float = Combat.region_garrison(2, b)
+	var want := Combat.resolve(30, g, sim.region(2).defense_mod, b)
+	_check_close("campaign: an unordered battle lasts the sheet's time", (f.ends_at - f.started_at) * 60.0, want.minutes, 1e-6)
+	var mid: Dictionary = War.fight_state(sim, f)
+	_check("campaign: both sides start at full strength", absf(mid.att - 30.0) < 1e-3 and absf(mid.def - g) < 1e-3, "%s g=%f" % [mid, g])
+	sim.advance(want.minutes / 60.0 * 0.5)
+	mid = War.fight_state(sim, f)
+	_check("campaign: half way through, both sides have lost soldiers", mid.att < 30.0 and mid.def < g and mid.def > 0.0)
+	sim.advance(want.minutes / 60.0)
+	_check("campaign: the region is taken", sim.owns(2) and sim.fights.is_empty())
+	_check_close("campaign: every survivor stays (the sheet's survivors)", War.stack(sim, 2), want.survivors, 1e-6)
+
+	# Orders on the same fight, from the same moment.
+	var outcomes := {}
+	for order in ["", "charge", "hold"]:
+		var o = _campaign(b)
+		_march_and_arrive(o, 1, 2, 30)
+		War.set_order(o, 2, order)
+		var fo: Dictionary = o.fights[0]
+		var t: float = (fo.ends_at - fo.started_at) * 60.0
+		o.advance(1.0)
+		outcomes[order] = {"t": t, "left": War.stack(o, 2), "won": o.owns(2)}
+	_check("campaign: charge ends sooner", outcomes.charge.t < outcomes[""].t * 0.6)
+	_check("campaign: charge costs more soldiers", outcomes.charge.left < outcomes[""].left)
+	_check("campaign: hold takes longer", outcomes.hold.t > outcomes[""].t * 2.0)
+	_check("campaign: hold costs fewer soldiers", outcomes.hold.left > outcomes[""].left)
+	_check("campaign: all three still win this one", outcomes.charge.won and outcomes.hold.won and outcomes[""].won)
+
+	# Reserves turn a losing attack around.
+	var lose = _campaign(b)
+	_march_and_arrive(lose, 1, 2, 12)
+	var lf: Dictionary = lose.fights[0]
+	_check("campaign: 12 against region 2 would lose", War._powers_after(lose, lf, 10.0).x <= 0.0)
+	War.send(lose, 1, 2, 30)
+	_check("campaign: reserves into a battle next door march faster",
+		absf((lose.marches[0].arrives_at - lose.hours) * 60.0 - War.march_minutes(lose, 1, 2)) < 1e-6
+		and War.march_minutes(lose, 1, 2) < War.march_minutes(_campaign(b), 1, 2))
+	lose.advance(1.0)
+	_check("campaign: ...and win it", lose.owns(2))
+
+	# Retreat: survivors walk home, the defenders keep the region.
+	var back = _campaign(b)
+	_march_and_arrive(back, 1, 2, 30)
+	back.advance(0.5 / 60.0)
+	var st: Dictionary = War.fight_state(back, back.fights[0])
+	War.retreat(back, 2)
+	_check("campaign: retreat ends the battle", back.fights.is_empty() and not back.owns(2))
+	_check_close("campaign: their defenders keep the region", back.region(2).garrison, st.def, 1e-6)
+	back.advance(1.0)
+	_check_close("campaign: survivors come home, less the retreat's cost", back.soldiers, 70.0 + st.att * (1.0 - b.num("retreat_loss")), 1e-6)
+
+	# Can't move out of a region that's fighting, or past what's there.
+	var rules = _campaign(b, 10.0)
+	_check("campaign: can't send more than is there", War.send_blocker(rules, 1, 2, 11, "You") != "")
+	_check("campaign: can't send to a region that isn't next door", War.send_blocker(rules, 1, 12, 5, "You") != "")
+	return true
+
+
+func test_campaign_opponents(b) -> bool:
+	var calm = _campaign(b, 5.0)
+	calm.advance(1.0)
+	_check("ai: at peace, nobody marches on you", calm.marches.is_empty() and calm.owns(1))
+	_check("ai: at peace, they still recruit up to their cap",
+		calm.region(4).garrison > Combat.region_garrison(4, b) and calm.region(4).garrison <= (Combat.region_garrison(2, b) + Combat.region_garrison(3, b) + Combat.region_garrison(4, b)) * b.num("ai_army_cap_mult"))
+
+	# Take region 2, then leave it nearly empty: Kharn comes back for it.
+	var sim = _campaign(b, 120.0)
+	_march_and_arrive(sim, 1, 2, 100)
+	sim.advance(10.0 / 60.0)
+	_check("ai: marching on Kharn starts a war", sim.ai["Kharn Clans"].war)
+	_check("ai: we took region 2", sim.owns(2))
+	War.send(sim, 2, 1, floori(War.stack(sim, 2)) - 1)
+	var retook := false
+	var counter := false
+	for i in 40:
+		sim.advance(30.0 / 3600.0)
+		counter = counter or sim.marches.any(func(m): return m.owner == "Kharn Clans" and m.to == 2)
+		if sim.region(2).owner == "Kharn Clans":
+			retook = true
+			break
+	_check("ai: Kharn counter-attacks a thin region (visible march first)", counter)
+	_check("ai: ...and retakes it", retook)
+
+	# Hold it with a real garrison and they don't throw soldiers away.
+	var held = _campaign(b, 250.0)
+	_march_and_arrive(held, 1, 2, 200)
+	held.advance(20.0 / 60.0)
+	_check("ai: a strong garrison isn't attacked", held.owns(2) and held.owns(1) and not held.marches.any(func(m): return m.owner != "You" and m.to == 2))
+	_check("ai: they reinforce the border you threaten",
+		held.region(4).garrison + held.region(3).garrison > Combat.region_garrison(3, b) + Combat.region_garrison(4, b),
+		"r3 %.1f r4 %.1f marches %s" % [held.region(3).garrison, held.region(4).garrison, held.marches])
+
+	# Offline: they recruit and reinforce, but launch no attacks.
+	var away = _campaign(b, 60.0)
+	_march_and_arrive(away, 1, 2, 60)
+	away.advance(5.0 / 60.0)
+	War.send(away, 2, 1, floori(War.stack(away, 2)) - 1)
+	away.advance(3.0 / 60.0)
+	away.marches = away.marches.filter(func(m): return m.owner == "You")
+	away.catch_up(2.0)
+	_check("ai: no attacks while you're away", away.owns(2))
+
+	# Trade partners never go to war.
+	var friends = _campaign(b, 5.0)
+	for civ in friends.civs:
+		friends.sign_trade(civ)
+	for r in [2, 3, 4, 5, 6, 7]:
+		friends.region(r).owner = "You"
+	friends.advance(0.5)
+	_check("ai: trade partners stay at peace even when you're big", not War.at_war(friends, "Kharn Clans"))
+
+	# An empty capital still has its militia.
+	var empty = _campaign(b, 0.0)
+	War.send(empty, 2, 1, 3, "Kharn Clans")
+	empty.advance(3.0 / 60.0)
+	_check("campaign: the militia holds an empty capital against a few", empty.owns(1))
+
+	# Losing the capital stops training.
+	var fallen = _campaign(b, 0.0)
+	fallen.set_train_target(1e9)
+	fallen._lose_region(1, "Kharn Clans", 5.0)
+	var before: float = fallen.soldiers
+	fallen.advance(0.2)
+	_check("campaign: no capital, no training", fallen.soldiers == before)
+	return true
+
+
+func test_campaign_offline_and_saves(b) -> bool:
+	var on = _campaign(b, 80.0)
+	var off = _campaign(b, 80.0)
+	for s in [on, off]:
+		s.sign_trade("Kharn Clans")   # online they'd counter-attack, offline they can't: compare without that
+		War.send(s, 1, 2, 40)
+		War.send(s, 1, 3, 30)
+	on.advance(0.75)
+	off.catch_up(0.75)
+	_check("campaign offline: same owners as playing through", on.regions.map(func(r): return r.owner) == off.regions.map(func(r): return r.owner))
+	_check_close("campaign offline: same stack in region 2", War.stack(off, 2), War.stack(on, 2), 1e-6)
+	_check_close("campaign offline: same stack in region 3", War.stack(off, 3), War.stack(on, 3), 1e-6)
+
+	var a = _campaign(b, 80.0)
+	_march_and_arrive(a, 1, 2, 40)
+	War.set_order(a, 2, "hold")
+	War.send(a, 1, 3, 20)
+	a.advance(0.3 / 60.0)
+	var c = Sim.new_home_planet(b)
+	c.apply_dict(JSON.parse_string(JSON.stringify(a.to_dict())))
+	_check("campaign save: fights, marches and orders come back", c.campaign and c.fights.size() == 1 and c.marches.size() == a.marches.size() and c.fights[0].order_att == "hold")
+	a.advance(0.5)
+	c.advance(0.5)
+	_check("campaign save: and play out the same", a.owns(2) == c.owns(2) and absf(War.stack(a, 2) - War.stack(c, 2)) < 1e-3,
+		"%s %s | %s %s | %s" % [a.owns(2), War.stack(a, 2), c.owns(2), War.stack(c, 2), [a.regions.map(func(r): return r.garrison), c.regions.map(func(r): return r.garrison)]])
+	return true

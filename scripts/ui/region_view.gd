@@ -5,6 +5,7 @@ extends VBoxContainer
 const Look := preload("res://scripts/ui/look.gd")
 const Icon := preload("res://scripts/ui/icon.gd")
 const Sim := preload("res://scripts/sim/sim.gd")
+const War := preload("res://scripts/sim/war.gd")
 
 signal back_tapped
 signal empty_slot_tapped(region_idx: int)
@@ -12,6 +13,8 @@ signal building_tapped(building_id: int)
 signal attack_tapped(region_idx: int)
 signal annex_tapped(region_idx: int)
 signal move_soldiers(region_idx: int, n: int)   ## positive: in from home, negative: back home
+signal battle_tapped(region_idx: int)   ## campaign: watch the battle here
+signal send_from(region_idx: int)       ## campaign: send this region's soldiers somewhere
 
 const COLUMNS := 4
 
@@ -60,6 +63,9 @@ func rebuild() -> void:
 		for i in reg.slots:
 			grid.add_child(_slot_tile(Icon.make(Look.DIM, "?", 2, true), "Held", reg.owner.split(" ")[0], "", true, Callable()))
 		add_child(Look.label("Garrison %s · defense ×%.2f with home advantage ×%.2f" % [Look.num(reg.garrison), reg.defense_mod, sim.b.num("def_advantage")], Look.FONT_SIZE))
+		if sim.campaign:
+			_campaign_enemy_actions(reg)
+			return
 		if sim.river_crossing(region_idx):
 			var rv := Look.label("Every border you hold with it is a river: their defense +%d%%. A dry border removes it." % roundi(sim.b.num("river_crossing_defense") * 100), Look.FONT_SMALL, Look.OWNER_COLORS["Veyra Compact"])
 			rv.name = "river"
@@ -118,8 +124,58 @@ func rebuild() -> void:
 	add_child(summary)
 
 
+## Campaign: watch a battle here, or send soldiers from next door; or annex.
+func _campaign_enemy_actions(reg: Dictionary) -> void:
+	var sim = Game.sim
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 4)
+	var main := Button.new()
+	main.custom_minimum_size = Vector2(0, 44)
+	main.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	if not War.fight_at(sim, region_idx).is_empty():
+		main.name = "watch"
+		main.text = "Watch the battle"
+		main.pressed.connect(func(): battle_tapped.emit(region_idx))
+	else:
+		main.name = "plan_attack"
+		var border: bool = sim.neighbours(region_idx).any(func(n): return sim.owns(n))
+		main.text = "Attack" if border else "Not on your border"
+		main.disabled = not border
+		main.pressed.connect(func(): attack_tapped.emit(region_idx))
+	row.add_child(main)
+	var annex := Button.new()
+	annex.name = "annex"
+	annex.custom_minimum_size = Vector2(0, 44)
+	annex.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	annex.text = "Annex: talks under way" if sim.annexing(region_idx) else "Annex instead"
+	annex.pressed.connect(func(): annex_tapped.emit(region_idx))
+	row.add_child(annex)
+	add_child(row)
+
+
 func _add_garrison_row(reg: Dictionary) -> void:
 	var sim = Game.sim
+	if sim.campaign:
+		var crow := HBoxContainer.new()
+		crow.add_theme_constant_override("separation", 4)
+		var here := Look.label("Soldiers here %s" % Look.num(War.stack(sim, region_idx)), Look.FONT_SIZE)
+		here.name = "garrison"
+		here.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		crow.add_child(here)
+		var fighting: bool = not War.fight_at(sim, region_idx).is_empty()
+		var sb := Button.new()
+		sb.name = "watch" if fighting else "send"
+		sb.text = "Watch the battle" if fighting else "Send troops"
+		sb.custom_minimum_size = Vector2(110, 32)
+		sb.disabled = not fighting and War.stack(sim, region_idx) < 1.0
+		sb.pressed.connect(func():
+			if fighting:
+				battle_tapped.emit(region_idx)
+			else:
+				send_from.emit(region_idx))
+		crow.add_child(sb)
+		add_child(crow)
+		return
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 4)
 	var info := Look.label("Garrison %s" % Look.num(reg.garrison), Look.FONT_SIZE)

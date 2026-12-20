@@ -44,6 +44,7 @@ func new_game(map_seed: int = -1, geography: bool = true) -> void:
 		map_seed = int(now_unix()) % 1000000
 	if geography:
 		sim = PlanetFactory.new_game(Balance.data, map_seed).sim
+		sim.start_campaign()
 	else:
 		sim = Sim.new_home_planet(Balance.data, map_seed)
 	_acc = 0.0
@@ -169,6 +170,20 @@ func cmd_attack(region_idx: int, count: int, on_capture: String) -> bool:
 	return _after(sim.attack(region_idx, count, on_capture))
 
 
+## Campaign: march soldiers across a border (a move, an attack, or reserves).
+func cmd_send(from: int, to: int, n: int, on_capture: String = "Occupy") -> bool:
+	return _after(Sim.War.send(sim, from, to, n, Sim.PLAYER, on_capture))
+
+
+## Campaign: "charge", "hold" or "" (fight normally) in a battle you're in.
+func cmd_order(region_idx: int, order: String) -> bool:
+	return _after(Sim.War.set_order(sim, region_idx, order))
+
+
+func cmd_retreat(region_idx: int) -> bool:
+	return _after(Sim.War.retreat(sim, region_idx))
+
+
 func cmd_sign_trade(civ_name: String) -> bool:
 	return _after(sim.sign_trade(civ_name))
 
@@ -277,4 +292,4 @@ func _structure() -> String:
 	for reg in sim.regions:
 		if reg.owner == Sim.PLAYER:
 			owned += 1 << reg.index
-	return "%d|%d|%d|%d|%d|%d" % [sim.buildings.size(), levels, owned, sim.queue.size(), sim.battles.size(), int(sim.train_target)] + "|%d|%d|%d|%d" % [sim.npc_raids.size(), int(sim.auto_reinforce), roundi(sim.soldiers), _garrisons()] + str(sim.automation) + "|%d" % (sim.annexes.size() + sim.civs.values().filter(func(c): return c.trade).size() * 100)
+	return "%d|%d|%d|%d|%d|%d" % [sim.buildings.size(), levels, owned, sim.queue.size(), sim.battles.size(), int(sim.train_target)] + "|%d|%d|%d|%d" % [sim.npc_raids.size(), int(sim.auto_reinforce), roundi(sim.soldiers), _garrisons()] + str(sim.automation) + "|%d" % (sim.annexes.size() + sim.civs.values().filter(func(c): return c.trade).size() * 100) + "|%d|%d" % [sim.marches.size(), sim.fights.size()]

@@ -81,3 +81,20 @@ Storage: hours of production a stockpile holds,8,"Citizens, food, metal, fuel an
 River crossing: defender bonus when every border you attack across is a river,20%,Only counts if you have no dry border with the region. Applies to NPC raids across rivers too,river_crossing_defense
 Generated maps: shortest cautious playthrough allowed (hrs),4.6,Each new map is played once in fast-forward; maps outside the window are redrawn. 60 maps averaged 4.91 h,map_cautious_hours_min
 Generated maps: longest cautious playthrough allowed (hrs),5.6,The sheet's fixed layout takes 5.1 h; the 6 h cap still applies,map_cautious_hours_max
+Campaign: minutes to march across one border,1.5,Times the destination's terrain defense mod (mountains are slow),march_minutes
+Campaign: march time multiplier over a river,1.5,When at least half the border is river,march_river_mult
+Campaign: reserves into a battle next door: share of march time,50%,They're already staged at the border,reserve_march_share
+Campaign: Charge order: battle speed,2,The battle runs this much faster,order_charge_speed
+Campaign: Charge order: how much harder the enemy hits you,1.15,Charging costs blood,order_charge_losses
+Campaign: Hold order: battle speed,0.4,Buys time for reserves,order_hold_speed
+Campaign: Hold order: how hard the enemy hits you,0.9,Dug in,order_hold_losses
+Campaign: share of soldiers lost when retreating,10%,,retreat_loss
+Campaign: AI recruits per region per hour,6,Gather at the civ's capital,ai_recruit_per_region_hr
+Campaign: AI army cap (x its regions' starting garrisons),1.25,,ai_army_cap_mult
+Campaign: AI defense margin over your stacks next door,1.1,Defense power it wants over the biggest stack threatening a region,ai_defense_margin
+Campaign: AI smallest garrison it leaves,3,,ai_min_garrison
+Campaign: AI minutes between attacks per civ,3,Only while the app is open,ai_attack_cooldown_min
+Campaign: regions you hold before every civ goes to war with you,6,Before that a civ fights only once you march on it,ai_war_at_regions
+Campaign: militia that always defends your capital,20,"Never marches; makes an empty capital cost something to take",capital_militia
+Campaign: minutes a civ needs to muster once war starts,3,"No moves or attacks until then, so a first strike lands",ai_muster_min
+Campaign: soldiers you start with,40,"Enough for a first strike right away (the idle sheet starts with 20)",campaign_starting_soldiers
