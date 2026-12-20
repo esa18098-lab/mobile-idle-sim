@@ -90,10 +90,13 @@ static func _try(s: int, regions: Array) -> Dictionary:
 	water.resize(W * H)
 	var rivers := PackedByteArray()
 	rivers.resize(W * H)
+	var flow := PackedInt32Array()
+	flow.resize(W * H)
 	for i in W * H:
 		cells[i] = SEA if owner[i] < 0 else regions[order.find(owner[i])].index
 		water[i] = LAKE if lake[i] else (OCEAN if owner[i] < 0 else LAND)
 		rivers[i] = 1 if river[i] and owner[i] >= 0 else 0
+		flow[i] = FLOW[i] if rivers[i] == 1 else -1
 	var by_region := {}
 	for t in n:
 		var idx: int = regions[order.find(t)].index
@@ -105,7 +108,7 @@ static func _try(s: int, regions: Array) -> Dictionary:
 	if not _biomes_ok(biome):
 		return {}
 	return {"w": W, "h": H, "cells": cells, "water": water, "river": rivers,
-		"trees": _trees(cells, water, rivers, f, biome),
+		"trees": _trees(cells, water, rivers, f, biome), "flow": flow,
 		"adjacency": by_region, "anchors": _anchors(cells, regions),
 		"biome": biome, "river_share": _river_shares(cells, rivers),
 		"lakes": _count_lakes(water), "rivers": _count_rivers(rivers)}
@@ -236,11 +239,17 @@ static func _lakes(rng: RandomNumberGenerator, land: Array, elev: PackedFloat32A
 	return lake
 
 
-## Rivers start high and run downhill to the sea or a lake.
+## Rivers start high and run downhill to the sea or a lake. Each river cell
+## remembers the cell it flows into (FLOW), so channels can be drawn cleanly.
+static var FLOW: Array = []
+
 static func _rivers(rng: RandomNumberGenerator, land: Array, lake: Array, elev: PackedFloat32Array) -> Array:
 	var river: Array = []
 	river.resize(W * H)
 	river.fill(false)
+	FLOW = []
+	FLOW.resize(W * H)
+	FLOW.fill(-1)
 	var want := rng.randi_range(2, 4)
 	var made := 0
 	for attempt in 60:
@@ -252,6 +261,7 @@ static func _rivers(rng: RandomNumberGenerator, land: Array, lake: Array, elev: 
 		var path: Array = [c]
 		var seen := {c: true}
 		var reached := false
+		var mouth := -1
 		while path.size() < 90:
 			var cur: int = path[-1]
 			var best := -1
@@ -267,12 +277,14 @@ static func _rivers(rng: RandomNumberGenerator, land: Array, lake: Array, elev: 
 				break
 			if not land[best] or river[best]:
 				reached = true   # sea, lake, or joined another river
+				mouth = best
 				break
 			path.append(best)
 			seen[best] = true
 		if reached and path.size() >= 9:
-			for p in path:
-				river[p] = true
+			for k in path.size():
+				river[path[k]] = true
+				FLOW[path[k]] = path[k + 1] if k + 1 < path.size() else mouth
 			made += 1
 	return river
 

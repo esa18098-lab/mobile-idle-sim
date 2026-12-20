@@ -121,6 +121,10 @@ The generator keeps these rules, and draws again with the next seed when a map c
 
 You can also edit a CSV directly to try something on the device, then copy the change back to the sheet. The sheet stays the source of truth.
 
+## Playing on an iPhone over Wi-Fi
+
+`tools/web-lan/build.sh` builds a folder with the web export and a tiny Windows server (`serve.ps1`, plain PowerShell, nothing to install). On the PC, double-click **Start game server.bat**. It shows an address like `http://192.168.1.23:8060`; open that in Safari on the phone, on the same Wi-Fi. The folder's README.txt has the firewall and Home Screen notes.
+
 ## Running a playthrough
 
 ```

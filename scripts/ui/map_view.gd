@@ -139,33 +139,26 @@ func _render(sim) -> Image:
 	return img
 
 
-## Rivers: a 2-pixel channel from each river cell's middle toward its river
-## neighbours (and into the sea or a lake at the mouth).
+## Rivers: a 2-pixel channel from each river cell's middle to the cell it
+## flows into (down to the sea or a lake at the mouth).
 func _draw_rivers(sim, img: Image) -> void:
 	var river: PackedByteArray = sim.map.get("river", PackedByteArray())
-	if river.is_empty():
+	var flow: PackedInt32Array = sim.map.get("flow", PackedInt32Array())
+	if river.is_empty() or flow.is_empty():
 		return
 	var W: int = sim.map.w
-	var H: int = sim.map.h
 	var half := CELL / 2 - 1
 	for i in river.size():
 		if river[i] == 0:
 			continue
-		var x := i % W
-		var y := i / W
-		var c := Vector2i(x * CELL + half, y * CELL + half)
+		var c := Vector2i((i % W) * CELL + half, (i / W) * CELL + half)
 		img.fill_rect(Rect2i(c, Vector2i(2, 2)), RIVER)
-		for d in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
-			var nx: int = x + d.x
-			var ny: int = y + d.y
-			if nx < 0 or ny < 0 or nx >= W or ny >= H:
-				continue
-			var j := ny * W + nx
-			if river[j] == 1 or sim.map.cells[j] == 0:
-				var a: Vector2i = c
-				var b: Vector2i = c + d * CELL
-				var rect := Rect2i(Vector2i(mini(a.x, b.x), mini(a.y, b.y)), Vector2i(absi(b.x - a.x) + 2, absi(b.y - a.y) + 2))
-				img.fill_rect(rect, RIVER)
+		var j: int = flow[i]
+		if j >= 0:
+			var d := Vector2i(j % W - i % W, j / W - i / W)
+			var a: Vector2i = c
+			var b: Vector2i = c + d * CELL
+			img.fill_rect(Rect2i(Vector2i(mini(a.x, b.x), mini(a.y, b.y)), Vector2i(absi(b.x - a.x) + 2, absi(b.y - a.y) + 2)), RIVER)
 		img.set_pixelv(c, RIVER_LIGHT)
 
 
