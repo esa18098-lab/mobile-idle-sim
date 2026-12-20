@@ -21,13 +21,14 @@ const FOAM := Color("#cfe3ea")
 const TREE_DARK := Color("#1f3d22")
 const TREE_LIGHT := Color("#4f8a46")
 const LINE := Color("#0d1015")
-const FLASH_SECONDS := 0.9
+const WAVE_SECONDS := 1.1
+const TINT := 0.68         ## how strongly land takes its owner's colour
 
 var _tex: ImageTexture
 var _owner_key := ""
 var _map_seed := -1
 var _patterns := {}        ## "terrain|owner" -> Image
-var _flash := {}           ## region -> seconds left
+var _waves: Array = []    ## capture waves: {region, old, t, dist, far}
 var _seen_events := 0
 var _t := 0.0
 
@@ -60,13 +61,13 @@ func _process(delta: float) -> void:
 	while _seen_events < sim.events.size():
 		var e: Dictionary = sim.events[_seen_events]
 		_seen_events += 1
-		if e.kind in ["captured", "annexed", "raid_lost"]:
-			_flash[e.region] = FLASH_SECONDS
-	for r in _flash.keys():
-		_flash[r] -= delta
-		if _flash[r] <= 0.0:
-			_flash.erase(r)
-	if not sim.battles.is_empty() or not sim.npc_raids.is_empty() or not _flash.is_empty() or not sim.annexes.is_empty():
+		if e.kind in ["captured", "annexed", "raid_lost"] and e.region > 0:
+			_start_wave(sim, e)
+	for w in _waves.duplicate():
+		w.t += delta
+		if w.t >= WAVE_SECONDS:
+			_waves.erase(w)
+	if not sim.battles.is_empty() or not sim.npc_raids.is_empty() or not _waves.is_empty() or not sim.annexes.is_empty():
 		queue_redraw()
 
 
@@ -124,7 +125,7 @@ func _render(sim) -> Image:
 					var is_lake: bool = oi >= 0 and not water.is_empty() and water[oi] == Sim.MapGen.LAKE
 					col = LAKE_LIGHT if is_lake else FOAM
 				elif sim.region(other).owner != sim.region(r).owner:
-					col = mine          # a frontier: each side shows its owner's colour
+					col = mine.darkened(0.35)   # a frontier: each side shows its owner's colour, strong
 				elif d.x < 0 or d.y < 0:
 					col = LINE          # same owner: one thin dark line between regions
 				else:
@@ -173,9 +174,9 @@ func _draw_trees(sim, img: Image) -> void:
 			continue
 		var x := (i % W) * CELL + 1 + (i * 7) % 2
 		var y := (i / W) * CELL + 1
-		var mine: bool = sim.region(sim.map.cells[i]).owner == Sim.PLAYER
-		var dark := TREE_DARK if mine else TREE_DARK.darkened(0.3)
-		var light := TREE_LIGHT if mine else TREE_LIGHT.lerp(Look.OWNER_COLORS.get(sim.region(sim.map.cells[i]).owner, Look.DIM), 0.18).darkened(0.3)
+		var own: Color = Look.OWNER_COLORS.get(sim.region(sim.map.cells[i]).owner, Look.DIM)
+		var dark := TREE_DARK.lerp(own, 0.3).darkened(0.25)
+		var light := TREE_LIGHT.lerp(own, TINT * 0.8)
 		img.fill_rect(Rect2i(x, y + 1, 3, 2), dark)
 		img.fill_rect(Rect2i(x + 1, y, 1, 1), light)
 		img.set_pixel(x, y + 1, light)
@@ -236,8 +237,8 @@ func _pattern(terrain: String, owner: String) -> Image:
 				"Coast":
 					if h % 13 == 0:
 						c = base.lightened(0.2)
-			if terrain != "sea" and terrain != "lake" and owner != "You":
-				c = c.lerp(Look.OWNER_COLORS.get(owner, Look.DIM), 0.18).darkened(0.3)
+			if terrain != "sea" and terrain != "lake":
+				c = c.lerp(Look.OWNER_COLORS.get(owner, Look.DIM), TINT)
 			img.set_pixel(x, y, c)
 	_patterns[key] = img
 	return img
@@ -253,13 +254,18 @@ func _draw() -> void:
 	var o := _origin()
 	if _tex:
 		draw_texture(_tex, o)
-	# Captured regions flash.
-	for r in _flash:
-		var a := clampf(_flash[r] / FLASH_SECONDS, 0.0, 1.0) * 0.7
-		var cells: PackedInt32Array = sim.map.cells
-		for i in cells.size():
-			if cells[i] == r:
-				draw_rect(Rect2(o + Vector2(i % sim.map.w, i / sim.map.w) * CELL, Vector2(CELL, CELL)), Color(1, 1, 1, a))
+	# A captured region turns its new colour in a wave from the border it was taken across.
+	for w in _waves:
+		var front: float = w.far * (w.t / WAVE_SECONDS)
+		var old_col: Color = w.old
+		old_col.a = 0.55
+		for c in w.dist:
+			var d: int = w.dist[c]
+			var p := o + Vector2(c % sim.map.w, c / sim.map.w) * CELL
+			if d > front + 0.5:
+				draw_rect(Rect2(p, Vector2(CELL, CELL)), old_col)
+			elif d > front - 1.0:
+				draw_rect(Rect2(p, Vector2(CELL, CELL)), Color(1, 1, 1, 0.55))
 	# Arrows under the labels.
 	for battle in sim.battles:
 		var from := _nearest_owned(sim, battle.region)
@@ -269,6 +275,39 @@ func _draw() -> void:
 		_arrow(_anchor(sim, raid.from), _anchor(sim, raid.target), Look.BAD)
 	for reg in sim.regions:
 		_label(sim, reg)
+
+
+func _start_wave(sim, e: Dictionary) -> void:
+	var r: int = e.region
+	var new_owner: String = sim.region(r).owner
+	var old_owner: String = "You" if e.kind == "raid_lost" else sim.region(r).civ
+	var cells: PackedInt32Array = sim.map.cells
+	var W: int = sim.map.w
+	var dist := {}
+	var q: Array = []
+	for i in cells.size():
+		if cells[i] != r:
+			continue
+		for nb in [i - 1, i + 1, i - W, i + W]:
+			if nb >= 0 and nb < cells.size() and cells[nb] != r and cells[nb] != 0 and sim.region(cells[nb]).owner == new_owner:
+				dist[i] = 0
+				q.append(i)
+				break
+	if q.is_empty():   # no shared border (e.g. annexed across water): start from the middle
+		var a: Vector2i = sim.map.anchors[r]
+		dist[a.y * W + a.x] = 0
+		q.append(a.y * W + a.x)
+	var head := 0
+	var far := 0
+	while head < q.size():
+		var c: int = q[head]
+		head += 1
+		for nb in [c - 1, c + 1, c - W, c + W]:
+			if nb >= 0 and nb < cells.size() and cells[nb] == r and not dist.has(nb):
+				dist[nb] = dist[c] + 1
+				far = maxi(far, dist[nb])
+				q.append(nb)
+	_waves.append({"region": r, "old": Look.OWNER_COLORS.get(old_owner, Look.DIM).lerp(Color.BLACK, 0.15), "t": 0.0, "dist": dist, "far": float(maxi(far, 1))})
 
 
 func _anchor(sim, r: int) -> Vector2:
@@ -336,6 +375,7 @@ func _label(sim, reg: Dictionary) -> void:
 	else:
 		var border: bool = sim.neighbours(reg.index).any(func(n): return sim.owns(n))
 		lines.append(["%s %s" % ["x" if border else "", Look.num(reg.garrison)], Look.ACCENT if border else Look.DIM])
+	_banner(p + Vector2(0, -lines.size() * 4.0 - 9), Look.OWNER_COLORS.get(reg.owner, Look.DIM), _is_capital(sim, reg))
 	var y := p.y - lines.size() * 4.0
 	for l in lines:
 		var w := font.get_string_size(l[0], HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE).x
@@ -343,6 +383,29 @@ func _label(sim, reg: Dictionary) -> void:
 		draw_string(font, pos + Vector2(1, 1), l[0], HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, Color(0, 0, 0, 0.85))
 		draw_string(font, pos, l[0], HORIZONTAL_ALIGNMENT_LEFT, -1, Look.FONT_SIZE, l[1])
 		y += 8.0
+
+
+## Your capital is region 1; each civilization's capital is its last region.
+func _is_capital(sim, reg: Dictionary) -> bool:
+	if reg.owner == Sim.PLAYER:
+		return reg.index == 1
+	var civ: Dictionary = sim.civs.get(reg.owner, {})
+	return not civ.is_empty() and reg.index == civ.last
+
+
+## A small pixel banner (and a crown over capitals) above each region's name.
+func _banner(at: Vector2, col: Color, capital: bool) -> void:
+	var p := at.floor()
+	draw_rect(Rect2(p + Vector2(-4, -6), Vector2(1, 9)), Color("#2a2a2a"))
+	draw_rect(Rect2(p + Vector2(-3, -6), Vector2(8, 5)), col.darkened(0.3))
+	draw_rect(Rect2(p + Vector2(-3, -6), Vector2(7, 4)), col)
+	draw_rect(Rect2(p + Vector2(-3, -6), Vector2(7, 1)), col.lightened(0.35))
+	if capital:
+		var gold := Color("#f2c94c")
+		var c := p + Vector2(-3, -11)
+		draw_rect(Rect2(c + Vector2(0, 2), Vector2(7, 2)), gold)
+		for dx in [0, 3, 6]:
+			draw_rect(Rect2(c + Vector2(dx, 0), Vector2(1, 2)), gold)
 
 
 static func _clock(hours_left: float) -> String:

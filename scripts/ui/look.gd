@@ -16,11 +16,13 @@ const FONT_SIZE := 8
 const FONT_SMALL := 8
 const FONT_TITLE := 16
 
+## Faction colours: four hues that stay apart from each other and from the
+## terrain greens and browns. Ownership is the loudest thing on the map.
 const OWNER_COLORS := {
-	"You": Color("#e3b341"),
-	"Kharn Clans": Color("#c8553d"),
-	"Veyra Compact": Color("#3fa7a3"),
-	"Ostrel Dominion": Color("#9a6ad6"),
+	"You": Color("#3d74e0"),
+	"Kharn Clans": Color("#cf3b33"),
+	"Veyra Compact": Color("#1fae8c"),
+	"Ostrel Dominion": Color("#9b55d6"),
 }
 
 const TERRAIN_COLORS := {
