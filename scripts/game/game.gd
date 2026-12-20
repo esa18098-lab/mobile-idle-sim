@@ -56,6 +56,8 @@ func load_game() -> bool:
 	var got := SaveSystem.read(save_path)
 	if not got.ok:
 		return false
+	if not bool(got.state.get("campaign", false)) and bool(got.state.get("geography", false)):
+		return false   # a save from the idle game before the campaign redesign: start a new campaign
 	sim = Sim.new_home_planet(Balance.data)
 	sim.apply_dict(got.state)
 	_acc = 0.0
